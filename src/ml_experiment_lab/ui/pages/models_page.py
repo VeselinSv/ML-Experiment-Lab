@@ -1,8 +1,8 @@
-"""Страница за избор и настройка на ML модели."""
+"""Страница за избор, настройка и обучение на ML модели."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Slot
 
 from PySide6.QtWidgets import (
     QComboBox,
@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QLabel,
+    QProgressBar,
+    QPushButton,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
@@ -38,6 +40,15 @@ from ml_experiment_lab.ui.widgets.preprocessing_settings_widget import (
     PreprocessingSettingsWidget,
 )
 
+from ml_experiment_lab.ui.workers.training_controller import (
+    TrainingController,
+)
+
+from ml_experiment_lab.ui.workers.training_worker import (
+    TrainingRequest,
+    TrainingResult,
+)
+
 
 TASK_TYPE_NAMES = {
     "classification": "Класификация",
@@ -57,6 +68,12 @@ class ModelsPage(QWidget):
 
         self._experiments_page = experiments_page
 
+        self._training_controller = TrainingController(self)
+
+        self._training_result: TrainingResult | None = None
+
+        self._active_request: TrainingRequest | None = None
+
         self._build_ui()
 
         self.refresh_experiment_configuration()
@@ -69,19 +86,19 @@ class ModelsPage(QWidget):
 
     @property
     def selected_algorithm(self) -> str | None:
-        """Връща избрания ML алгоритъм."""
+        """Връща избрания алгоритъм."""
 
         return self._algorithm_combo.currentData()
 
     @property
     def test_size(self) -> float:
-        """Връща дела на тестовата извадка между 0 и 1."""
+        """Връща дела на тестовата извадка."""
 
         return self._test_size_spin.value() / 100
 
     @property
     def random_state(self) -> int:
-        """Връща началната стойност за възпроизводимо разделяне."""
+        """Връща началната стойност за възпроизводимост."""
 
         return self._random_state_spin.value()
 
@@ -89,10 +106,7 @@ class ModelsPage(QWidget):
     def preprocessing_configuration(
         self,
     ) -> PreprocessingConfiguration | None:
-        """Връща настройките за предварителна обработка.
-
-        При невалидни настройки връща None.
-        """
+        """Връща настройките за предварителна обработка."""
 
         return (
             self._preprocessing_settings_widget
@@ -103,71 +117,63 @@ class ModelsPage(QWidget):
     def is_preprocessing_valid(self) -> bool:
         """Проверява валидността на Preprocessing настройките."""
 
-        return (
-            self._preprocessing_settings_widget
-            .is_valid
-        )
+        return self._preprocessing_settings_widget.is_valid
 
     @property
     def is_configuration_valid(self) -> bool:
-        """Проверява дали основната конфигурация е завършена.
+        """Проверява готовността на конфигурацията."""
 
-        Проверката включва:
-            - избран експеримент;
-            - избран тип ML задача;
-            - наличен ML алгоритъм;
-            - валидни Preprocessing настройки.
+        return not self._get_configuration_problems()
 
-        Не проверява дали конкретните данни позволяват
-        успешно обучение на избрания алгоритъм.
+    @property
+    def is_training(self) -> bool:
+        """Проверява дали има активно обучение."""
+
+        return self._training_controller.is_running
+
+    @property
+    def training_result(self) -> TrainingResult | None:
+        """Връща резултата от последното успешно обучение.
+
+        При стартиране на нов експеримент старият
+        резултат се изчиства.
         """
 
-        if self._experiments_page is None:
-            return False
+        return self._training_result
 
-        if (
-            self._experiments_page.experiment_configuration
-            is None
-        ):
-            return False
+    @staticmethod
+    def _create_label(text: str = "") -> QLabel:
+        """Създава текстов етикет с пренасяне на редовете."""
 
-        task_type = self.selected_task_type
+        label = QLabel(text)
 
-        if task_type not in TASK_TYPE_NAMES:
-            return False
+        label.setWordWrap(True)
 
-        available_algorithms = dict(
-            get_available_algorithms(task_type)
-        )
+        label.setTextFormat(Qt.TextFormat.PlainText)
 
-        if self.selected_algorithm not in available_algorithms:
-            return False
-
-        return self.is_preprocessing_valid
+        return label
 
     def _build_ui(self) -> None:
-        """Изгражда графичния интерфейс на страницата."""
+        """Изгражда графичния интерфейс."""
 
         page_layout = QVBoxLayout(self)
 
         page_layout.setSpacing(12)
 
-        # Заглавието остава извън scroll областта.
         title = QLabel("Модели")
 
         title.setObjectName("pageTitle")
 
-        subtitle = QLabel(
-            "Изберете тип задача, алгоритъм, настройки "
-            "за обучение и предварителна обработка на данните."
+        subtitle = self._create_label(
+            "Конфигурирайте, обучете и оценете "
+            "модел за машинно обучение."
         )
 
-        subtitle.setWordWrap(True)
-
         page_layout.addWidget(title)
+
         page_layout.addWidget(subtitle)
 
-        # Scroll област за основното съдържание.
+        # Scroll област.
         self._scroll_area = QScrollArea()
 
         self._scroll_area.setWidgetResizable(True)
@@ -189,55 +195,48 @@ class ModelsPage(QWidget):
             1,
         )
 
-        # Контейнер за съдържанието на страницата.
         content_widget = QWidget()
 
-        content_layout = QVBoxLayout(
-            content_widget
-        )
+        content_layout = QVBoxLayout(content_widget)
 
-        content_layout.setContentsMargins(
-            0,
-            0,
-            0,
-            0,
-        )
+        content_layout.setContentsMargins(0, 0, 0, 0)
 
         content_layout.setSpacing(12)
 
-        self._scroll_area.setWidget(
-            content_widget
-        )
+        self._scroll_area.setWidget(content_widget)
 
-        # Информация за избрания експеримент.
         content_layout.addWidget(
             self._build_experiment_group()
         )
 
-        # Настройки на ML модела.
+        self._model_group = self._build_model_group()
+
         content_layout.addWidget(
-            self._build_model_group()
+            self._model_group
         )
 
-        # Настройки за предварителна обработка.
-        content_layout.addWidget(
+        self._preprocessing_group = (
             self._build_preprocessing_group()
         )
 
-        # Обобщение на цялостната конфигурация.
+        content_layout.addWidget(
+            self._preprocessing_group
+        )
+
         content_layout.addWidget(
             self._build_summary_group()
         )
 
-        information_label = QLabel(
-            "Можете да променяте настройките преди обучението. "
-            "Параметрите на предварителната обработка ще бъдат "
-            "научени единствено от тренировъчните данни. "
-            "Стартирането на обучението и визуализацията "
-            "на резултатите ще бъдат добавени впоследствие."
+        content_layout.addWidget(
+            self._build_training_group()
         )
 
-        information_label.setWordWrap(True)
+        information_label = self._create_label(
+            "Предварителната обработка се обучава "
+            "единствено върху тренировъчните данни. "
+            "Тестовите данни се използват за оценяване "
+            "на обучения модел."
+        )
 
         content_layout.addWidget(
             information_label
@@ -245,11 +244,8 @@ class ModelsPage(QWidget):
 
         content_layout.addStretch(1)
 
-        # Свързваме сигналите след създаване
-        # на всички графични компоненти.
         self._connect_signals()
 
-        # Зареждаме алгоритмите за първоначалната задача.
         self._update_algorithms()
 
     def _build_experiment_group(self) -> QGroupBox:
@@ -261,14 +257,8 @@ class ModelsPage(QWidget):
 
         layout = QVBoxLayout(group)
 
-        self._configuration_label = QLabel(
+        self._configuration_label = self._create_label(
             "Информацията за експеримента ще се показва тук."
-        )
-
-        self._configuration_label.setWordWrap(True)
-
-        self._configuration_label.setTextFormat(
-            Qt.TextFormat.PlainText
         )
 
         layout.addWidget(
@@ -278,7 +268,7 @@ class ModelsPage(QWidget):
         return group
 
     def _build_model_group(self) -> QGroupBox:
-        """Изгражда секцията за настройките на ML модела."""
+        """Изгражда настройките на ML модела."""
 
         group = QGroupBox(
             "Настройки на ML модела"
@@ -296,18 +286,15 @@ class ModelsPage(QWidget):
             QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
         )
 
-        # Тип ML задача.
+        # Тип задача.
         self._task_combo = QComboBox()
 
-        self._task_combo.addItem(
-            "Класификация",
-            "classification",
-        )
+        for task_id, task_name in TASK_TYPE_NAMES.items():
 
-        self._task_combo.addItem(
-            "Регресия",
-            "regression",
-        )
+            self._task_combo.addItem(
+                task_name,
+                task_id,
+            )
 
         self._task_combo.setToolTip(
             "Изберете дали моделът трябва да прогнозира "
@@ -325,7 +312,7 @@ class ModelsPage(QWidget):
         self._algorithm_combo.setMinimumWidth(280)
 
         self._algorithm_combo.setToolTip(
-            "Изберете алгоритъм, подходящ за типа на задачата."
+            "Изберете алгоритъм, подходящ за типа задача."
         )
 
         layout.addRow(
@@ -333,13 +320,10 @@ class ModelsPage(QWidget):
             self._algorithm_combo,
         )
 
-        # Размер на тестовата извадка.
+        # Тестова извадка.
         self._test_size_spin = QDoubleSpinBox()
 
-        self._test_size_spin.setRange(
-            5,
-            50,
-        )
+        self._test_size_spin.setRange(5, 50)
 
         self._test_size_spin.setDecimals(0)
 
@@ -350,8 +334,7 @@ class ModelsPage(QWidget):
         self._test_size_spin.setSuffix(" %")
 
         self._test_size_spin.setToolTip(
-            "Определя какъв процент от редовете ще бъде "
-            "използван за тестване на модела."
+            "Процент от редовете, използван за тестване."
         )
 
         layout.addRow(
@@ -370,8 +353,8 @@ class ModelsPage(QWidget):
         self._random_state_spin.setValue(42)
 
         self._random_state_spin.setToolTip(
-            "Фиксирана начална стойност за възпроизводимо "
-            "разделяне на данните и обучение."
+            "Начална стойност за възпроизводимо "
+            "разделяне и обучение."
         )
 
         layout.addRow(
@@ -401,7 +384,7 @@ class ModelsPage(QWidget):
         return group
 
     def _build_summary_group(self) -> QGroupBox:
-        """Изгражда обобщението на текущите настройки."""
+        """Изгражда обобщението на конфигурацията."""
 
         group = QGroupBox(
             "Обобщение на конфигурацията"
@@ -411,13 +394,7 @@ class ModelsPage(QWidget):
 
         layout.setSpacing(8)
 
-        self._model_summary_label = QLabel()
-
-        self._model_summary_label.setWordWrap(True)
-
-        self._model_summary_label.setTextFormat(
-            Qt.TextFormat.PlainText
-        )
+        self._model_summary_label = self._create_label()
 
         layout.addWidget(
             self._model_summary_label
@@ -433,32 +410,18 @@ class ModelsPage(QWidget):
             QFrame.Shadow.Sunken
         )
 
-        layout.addWidget(
-            separator
-        )
+        layout.addWidget(separator)
 
-        self._preprocessing_summary_label = QLabel()
-
-        self._preprocessing_summary_label.setWordWrap(
-            True
-        )
-
-        self._preprocessing_summary_label.setTextFormat(
-            Qt.TextFormat.PlainText
+        self._preprocessing_summary_label = (
+            self._create_label()
         )
 
         layout.addWidget(
             self._preprocessing_summary_label
         )
 
-        self._configuration_status_label = QLabel()
-
-        self._configuration_status_label.setWordWrap(
-            True
-        )
-
-        self._configuration_status_label.setTextFormat(
-            Qt.TextFormat.PlainText
+        self._configuration_status_label = (
+            self._create_label()
         )
 
         layout.addWidget(
@@ -467,8 +430,82 @@ class ModelsPage(QWidget):
 
         return group
 
+    def _build_training_group(self) -> QGroupBox:
+        """Изгражда секцията за стартиране на обучение."""
+
+        group = QGroupBox(
+            "Обучение на ML модел"
+        )
+
+        layout = QVBoxLayout(group)
+
+        layout.setSpacing(10)
+
+        description = self._create_label(
+            "Стартирайте обучение с текущата конфигурация. "
+            "Моделът ще бъде обучен и оценен "
+            "в отделна работна нишка."
+        )
+
+        layout.addWidget(description)
+
+        self._train_button = QPushButton(
+            "Стартирай обучение"
+        )
+
+        self._train_button.setMinimumHeight(38)
+
+        self._train_button.setEnabled(False)
+
+        self._train_button.setAccessibleName(
+            "Стартирай обучение на ML модел"
+        )
+
+        layout.addWidget(
+            self._train_button
+        )
+
+        # Неопределен индикатор за изпълнение.
+        self._training_progress_bar = QProgressBar()
+
+        self._training_progress_bar.setRange(0, 0)
+
+        self._training_progress_bar.setTextVisible(False)
+
+        self._training_progress_bar.setAccessibleName(
+            "Индикатор за изпълнение на обучението"
+        )
+
+        self._training_progress_bar.hide()
+
+        layout.addWidget(
+            self._training_progress_bar
+        )
+
+        self._training_status_label = self._create_label(
+            "Няма стартирано обучение."
+        )
+
+        layout.addWidget(
+            self._training_status_label
+        )
+
+        self._training_result_label = self._create_label(
+            "Все още няма резултати от обучение."
+        )
+
+        self._training_result_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+
+        layout.addWidget(
+            self._training_result_label
+        )
+
+        return group
+
     def _connect_signals(self) -> None:
-        """Свързва промените в настройките с обобщението."""
+        """Свързва графичните контроли и работния контролер."""
 
         self._task_combo.currentIndexChanged.connect(
             self._on_task_type_changed
@@ -490,13 +527,35 @@ class ModelsPage(QWidget):
             self._on_preprocessing_settings_changed
         )
 
+        self._train_button.clicked.connect(
+            self.start_training
+        )
+
+        self._training_controller.started.connect(
+            self._on_training_started
+        )
+
+        self._training_controller.progress_changed.connect(
+            self._on_training_progress
+        )
+
+        self._training_controller.succeeded.connect(
+            self._on_training_succeeded
+        )
+
+        self._training_controller.failed.connect(
+            self._on_training_failed
+        )
+
+        self._training_controller.finished.connect(
+            self._on_training_finished
+        )
+
     def _on_task_type_changed(
         self,
-        index: int,
+        _index: int,
     ) -> None:
-        """Обновява алгоритмите при смяна на типа задача."""
-
-        del index
+        """Обновява алгоритмите при смяна на задачата."""
 
         self._update_algorithms()
 
@@ -504,14 +563,12 @@ class ModelsPage(QWidget):
         self,
         *_args,
     ) -> None:
-        """Обновява отчета при промяна на ML настройките."""
+        """Обновява обобщението при промяна на ML настройки."""
 
         self._update_configuration_summary()
 
-    def _on_preprocessing_settings_changed(
-        self,
-    ) -> None:
-        """Обновява отчета при промяна на Preprocessing."""
+    def _on_preprocessing_settings_changed(self) -> None:
+        """Обновява обобщението при промяна на Preprocessing."""
 
         self._update_configuration_summary()
 
@@ -530,10 +587,9 @@ class ModelsPage(QWidget):
 
             if task_type in TASK_TYPE_NAMES:
 
-                for (
-                    algorithm_id,
-                    algorithm_name,
-                ) in get_available_algorithms(task_type):
+                for algorithm_id, algorithm_name in (
+                    get_available_algorithms(task_type)
+                ):
 
                     self._algorithm_combo.addItem(
                         algorithm_name,
@@ -549,7 +605,7 @@ class ModelsPage(QWidget):
         self._update_configuration_summary()
 
     def _update_model_summary(self) -> None:
-        """Обновява обобщението за ML модела."""
+        """Обновява обобщението на ML настройките."""
 
         task_name = TASK_TYPE_NAMES.get(
             self.selected_task_type,
@@ -558,31 +614,21 @@ class ModelsPage(QWidget):
 
         algorithm_name = (
             self._algorithm_combo.currentText()
+            or "Не е избран"
         )
-
-        if not algorithm_name:
-            algorithm_name = "Не е избран"
 
         test_percentage = (
             self._test_size_spin.value()
         )
 
-        training_percentage = (
-            100 - test_percentage
-        )
+        training_percentage = 100 - test_percentage
 
         details = [
             "Настройки на ML модела:",
             f"Тип задача: {task_name}",
             f"Алгоритъм: {algorithm_name}",
-            (
-                "Тренировъчна извадка: "
-                f"{training_percentage:.0f}%"
-            ),
-            (
-                "Тестова извадка: "
-                f"{test_percentage:.0f}%"
-            ),
+            f"Тренировъчна извадка: {training_percentage:.0f}%",
+            f"Тестова извадка: {test_percentage:.0f}%",
             (
                 "Начално състояние (Random State): "
                 f"{self.random_state}"
@@ -596,9 +642,7 @@ class ModelsPage(QWidget):
     def _update_preprocessing_summary(self) -> None:
         """Обновява обобщението за предварителната обработка."""
 
-        configuration = (
-            self.preprocessing_configuration
-        )
+        configuration = self.preprocessing_configuration
 
         if configuration is None:
 
@@ -611,17 +655,13 @@ class ModelsPage(QWidget):
 
             return
 
-        numeric_strategy_name = (
-            NUMERIC_IMPUTATION_STRATEGIES[
-                configuration.numeric_imputation_strategy
-            ]
-        )
+        numeric_strategy = NUMERIC_IMPUTATION_STRATEGIES[
+            configuration.numeric_imputation_strategy
+        ]
 
-        categorical_strategy_name = (
-            CATEGORICAL_IMPUTATION_STRATEGIES[
-                configuration.categorical_imputation_strategy
-            ]
-        )
+        categorical_strategy = CATEGORICAL_IMPUTATION_STRATEGIES[
+            configuration.categorical_imputation_strategy
+        ]
 
         scaling_name = SCALING_METHODS[
             configuration.scaling_method
@@ -632,28 +672,19 @@ class ModelsPage(QWidget):
         ]
 
         drop_empty_text = (
-            "Да"
-            if configuration.drop_empty_columns
-            else "Не"
+            "Да" if configuration.drop_empty_columns else "Не"
         )
 
         drop_constant_text = (
-            "Да"
-            if configuration.drop_constant_features
-            else "Не"
+            "Да" if configuration.drop_constant_features else "Не"
         )
 
         details = [
             "Предварителна обработка:",
-            f"Числово попълване: {numeric_strategy_name}",
+            f"Числово попълване: {numeric_strategy}",
         ]
 
-        # Числовата константа се показва само
-        # когато действително ще се използва.
-        if (
-            configuration.numeric_imputation_strategy
-            == "constant"
-        ):
+        if configuration.numeric_imputation_strategy == "constant":
 
             details.append(
                 "Числова константа: "
@@ -661,16 +692,10 @@ class ModelsPage(QWidget):
             )
 
         details.append(
-            "Категориално попълване: "
-            f"{categorical_strategy_name}"
+            f"Категориално попълване: {categorical_strategy}"
         )
 
-        # Категориалната константа може да се използва
-        # и като резервна стойност за празни колони.
-        if (
-            configuration.categorical_imputation_strategy
-            == "constant"
-        ):
+        if configuration.categorical_imputation_strategy == "constant":
 
             details.append(
                 "Категориална константа: "
@@ -704,30 +729,27 @@ class ModelsPage(QWidget):
             "\n".join(details)
         )
 
-    def _update_configuration_status(self) -> None:
-        """Обновява състоянието на цялостната конфигурация."""
+    def _get_configuration_problems(self) -> list[str]:
+        """Връща проблемите в текущата конфигурация."""
 
         problems = []
 
-        # Проверяваме връзката с ExperimentsPage.
         if self._experiments_page is None:
 
             problems.append(
                 "Страницата за експерименти не е свързана."
             )
 
-        elif (
-            self._experiments_page.experiment_configuration
-            is None
-        ):
+        elif self._experiments_page.experiment_configuration is None:
 
             problems.append(
                 "Не е завършена конфигурацията "
                 "на експеримента."
             )
 
-        # Проверяваме типа задача.
-        if self.selected_task_type not in TASK_TYPE_NAMES:
+        task_type = self.selected_task_type
+
+        if task_type not in TASK_TYPE_NAMES:
 
             problems.append(
                 "Не е избран валиден тип ML задача."
@@ -736,27 +758,28 @@ class ModelsPage(QWidget):
         else:
 
             available_algorithms = dict(
-                get_available_algorithms(
-                    self.selected_task_type
-                )
+                get_available_algorithms(task_type)
             )
 
-            if (
-                self.selected_algorithm
-                not in available_algorithms
-            ):
+            if self.selected_algorithm not in available_algorithms:
 
                 problems.append(
                     "Не е избран валиден ML алгоритъм."
                 )
 
-        # Проверяваме настройките за Preprocessing.
         if not self.is_preprocessing_valid:
 
             problems.append(
                 "Настройките за предварителна "
                 "обработка са невалидни."
             )
+
+        return problems
+
+    def _update_configuration_status(self) -> None:
+        """Обновява състоянието на конфигурацията."""
+
+        problems = self._get_configuration_problems()
 
         if problems:
 
@@ -780,6 +803,10 @@ class ModelsPage(QWidget):
                 "Настройките са готови за предаване "
                 "към механизма за обучение."
             )
+
+        self._train_button.setEnabled(
+            not problems and not self.is_training
+        )
 
     def _update_configuration_summary(self) -> None:
         """Обновява всички секции на обобщението."""
@@ -827,9 +854,7 @@ class ModelsPage(QWidget):
             f"Целева колона: {configuration.target_column}",
             (
                 "Входни колони: "
-                + ", ".join(
-                    configuration.feature_columns
-                )
+                + ", ".join(configuration.feature_columns)
             ),
             (
                 "Брой входни характеристики: "
@@ -849,9 +874,309 @@ class ModelsPage(QWidget):
 
         self._update_configuration_summary()
 
+    def _create_training_request(self) -> TrainingRequest:
+        """Създава независима заявка за обучение."""
+
+        problems = self._get_configuration_problems()
+
+        if problems:
+
+            raise ValueError(
+                "\n".join(problems)
+            )
+
+        if self._experiments_page is None:
+
+            raise ValueError(
+                "Няма свързана страница за експерименти."
+            )
+
+        configuration = (
+            self._experiments_page.experiment_configuration
+        )
+
+        preprocessing_configuration = (
+            self.preprocessing_configuration
+        )
+
+        algorithm = self.selected_algorithm
+
+        if (
+            configuration is None
+            or preprocessing_configuration is None
+            or algorithm is None
+        ):
+
+            raise ValueError(
+                "Конфигурацията за обучение е непълна."
+            )
+
+        return TrainingRequest(
+            dataset=configuration.dataset,
+            target_column=configuration.target_column,
+            feature_columns=tuple(
+                configuration.feature_columns
+            ),
+            task_type=self.selected_task_type,
+            algorithm=algorithm,
+            test_size=self.test_size,
+            random_state=self.random_state,
+            preprocessing_configuration=(
+                preprocessing_configuration
+            ),
+        )
+
+    @staticmethod
+    def _format_request(
+        request: TrainingRequest,
+    ) -> str:
+        """Форматира идентификацията на експеримента."""
+
+        task_name = TASK_TYPE_NAMES.get(
+            request.task_type,
+            request.task_type,
+        )
+
+        algorithm_name = dict(
+            get_available_algorithms(request.task_type)
+        ).get(
+            request.algorithm,
+            request.algorithm,
+        )
+
+        details = [
+            f"Файл: {request.dataset.path.name}",
+            f"Целева колона: {request.target_column}",
+            f"Тип задача: {task_name}",
+            f"Алгоритъм: {algorithm_name}",
+            f"Тестова извадка: {request.test_size * 100:.0f}%",
+            f"Random State: {request.random_state}",
+        ]
+
+        if request.dataset.sheet_name is not None:
+
+            details.insert(
+                1,
+                f"Работен лист: {request.dataset.sheet_name}",
+            )
+
+        return "\n".join(details)
+
+    @Slot()
+    def start_training(self) -> None:
+        """Стартира обучение от текущата конфигурация."""
+
+        # Предпазваме се от повторно стартиране,
+        # включително при директно извикване на метода.
+        if self.is_training:
+            return
+
+        self.refresh_experiment_configuration()
+
+        try:
+
+            request = self._create_training_request()
+
+        except ValueError as exc:
+
+            self._training_status_label.setText(
+                f"Обучението не може да стартира:\n{exc}"
+            )
+
+            return
+
+        # Запазваме конфигурацията на конкретния експеримент.
+        self._active_request = request
+
+        self._training_result = None
+
+        self._training_result_label.setText(
+            "Текущ експеримент:\n"
+            + self._format_request(request)
+        )
+
+        try:
+
+            self._training_controller.start(
+                request
+            )
+
+        except (RuntimeError, TypeError) as exc:
+
+            self._active_request = None
+
+            self._training_status_label.setText(
+                f"Обучението не може да стартира: {exc}"
+            )
+
+            self._training_result_label.setText(
+                "Няма резултати от този експеримент."
+            )
+
+            self._update_configuration_summary()
+
+    def _set_training_controls_enabled(
+        self,
+        enabled: bool,
+    ) -> None:
+        """Разрешава или забранява промяната на настройките."""
+
+        self._model_group.setEnabled(enabled)
+
+        self._preprocessing_group.setEnabled(enabled)
+
+    @Slot()
+    def _on_training_started(self) -> None:
+        """Обновява интерфейса при стартиране."""
+
+        self._set_training_controls_enabled(False)
+
+        self._train_button.setEnabled(False)
+
+        self._train_button.setText(
+            "Изпълнява се обучение..."
+        )
+
+        self._training_status_label.setText(
+            "Стартиране на ML експеримента..."
+        )
+
+        self._training_progress_bar.show()
+
+    @Slot(str)
+    def _on_training_progress(
+        self,
+        message: str,
+    ) -> None:
+        """Показва текущия етап на експеримента."""
+
+        self._training_status_label.setText(
+            message
+        )
+
+    @Slot(object)
+    def _on_training_succeeded(
+        self,
+        result: TrainingResult,
+    ) -> None:
+        """Запазва и визуализира успешния резултат."""
+
+        self._training_result = result
+
+        experiment = result.experiment
+
+        report = result.preprocessing_report
+
+        details = [
+            "Резултат от последното успешно обучение:",
+            "",
+            self._format_request(result.request),
+            "",
+            f"Оригинални наблюдения: {report.original_row_count}",
+            f"Изключени наблюдения: {report.excluded_row_count}",
+            f"Тренировъчни наблюдения: {experiment.training_row_count}",
+            f"Тестови наблюдения: {experiment.test_row_count}",
+            f"Оригинални входни колони: {report.input_feature_count}",
+            f"Крайни характеристики: {experiment.feature_count}",
+            f"Диагностични предупреждения: {len(report.warnings)}",
+            "",
+            (
+                "Предварителна обработка и обучение: "
+                f"{result.training_seconds:.3f} s"
+            ),
+            (
+                "Оценяване: "
+                f"{result.evaluation_seconds:.3f} s"
+            ),
+            (
+                "Генериране на отчет: "
+                f"{result.report_seconds:.3f} s"
+            ),
+            (
+                "Общо време: "
+                f"{result.total_seconds:.3f} s"
+            ),
+        ]
+
+        self._training_result_label.setText(
+            "\n".join(details)
+        )
+
+        self._training_status_label.setText(
+            "Обучението и оценяването приключиха успешно."
+        )
+
+    @Slot(str)
+    def _on_training_failed(
+        self,
+        message: str,
+    ) -> None:
+        """Визуализира грешка от работната нишка."""
+
+        self._training_result = None
+
+        self._training_status_label.setText(
+            f"Експериментът завърши с грешка:\n{message}"
+        )
+
+        details = [
+            "Няма резултати от неуспешния експеримент."
+        ]
+
+        if self._active_request is not None:
+
+            details.append(
+                self._format_request(
+                    self._active_request
+                )
+            )
+
+        self._training_result_label.setText(
+            "\n\n".join(details)
+        )
+
+    @Slot()
+    def _on_training_finished(self) -> None:
+        """Възстановява интерфейса след приключване."""
+
+        self._active_request = None
+
+        self._training_progress_bar.hide()
+
+        self._train_button.setText(
+            "Стартирай обучение"
+        )
+
+        self._set_training_controls_enabled(True)
+
+        # Конфигурацията на ExperimentsPage може да
+        # е променена по време на обучението.
+        self.refresh_experiment_configuration()
+
+    def wait_for_training(
+        self,
+        timeout_ms: int | None = None,
+    ) -> bool:
+        """Изчаква нишката при контролирано затваряне."""
+
+        return self._training_controller.wait_for_thread(
+            timeout_ms
+        )
+
     def showEvent(self, event) -> None:
-        """Обновява конфигурацията при отваряне на страницата."""
+        """Обновява експеримента при отваряне на страницата."""
 
         super().showEvent(event)
 
         self.refresh_experiment_configuration()
+
+    def closeEvent(self, event) -> None:
+        """Не допуска затваряне при активна работна нишка."""
+
+        if self.is_training:
+
+            event.ignore()
+
+            return
+
+        super().closeEvent(event)

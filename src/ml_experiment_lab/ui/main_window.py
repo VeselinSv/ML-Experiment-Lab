@@ -15,6 +15,10 @@ from ml_experiment_lab.config import (
     WINDOW_MIN_WIDTH,
 )
 
+from ml_experiment_lab.experiment_history import (
+    ExperimentHistory,
+)
+
 from ml_experiment_lab.ui.pages.benchmarks_page import BenchmarksPage
 from ml_experiment_lab.ui.pages.dashboard_page import DashboardPage
 from ml_experiment_lab.ui.pages.datasets_page import DatasetsPage
@@ -40,7 +44,9 @@ class MainWindow(QMainWindow):
             WINDOW_MIN_HEIGHT,
         )
 
-        # Създаваме страниците на приложението.
+        # Единна история за всички страници.
+        self.experiment_history = ExperimentHistory()
+
         self.dashboard_page = DashboardPage()
 
         self.datasets_page = DatasetsPage()
@@ -50,14 +56,26 @@ class MainWindow(QMainWindow):
         )
 
         self.models_page = ModelsPage(
-            experiments_page=self.experiments_page
+            experiments_page=self.experiments_page,
+            experiment_history=self.experiment_history,
         )
 
-        self.benchmarks_page = BenchmarksPage()
+        self.benchmarks_page = BenchmarksPage(
+            experiment_history=self.experiment_history
+        )
 
         self.settings_page = SettingsPage()
 
-        # Контейнер за превключване между страниците.
+        # Обновяване след добавяне на експеримент.
+        self.models_page.history_changed.connect(
+            self.benchmarks_page.refresh_history
+        )
+
+        # Обновяване след изтриване на експеримент.
+        self.benchmarks_page.history_changed.connect(
+            self.models_page.refresh_experiment_configuration
+        )
+
         self.page_stack = QStackedWidget()
 
         self.page_stack.addWidget(
@@ -84,7 +102,6 @@ class MainWindow(QMainWindow):
             self.settings_page
         )
 
-        # Лява навигационна лента.
         sidebar = Sidebar(
             on_dashboard=self.show_dashboard,
             on_datasets=self.show_datasets,
@@ -94,7 +111,6 @@ class MainWindow(QMainWindow):
             on_settings=self.show_settings,
         )
 
-        # Основно разположение на прозореца.
         central_widget = QWidget()
 
         main_layout = QHBoxLayout(
@@ -109,8 +125,6 @@ class MainWindow(QMainWindow):
             central_widget
         )
 
-        # Допълнителна защита при прекратяване
-        # на Qt приложението чрез QApplication.quit().
         application = QCoreApplication.instance()
 
         if application is not None:
@@ -127,35 +141,37 @@ class MainWindow(QMainWindow):
         )
 
     def show_datasets(self) -> None:
-        """Показва страницата с наборите от данни."""
+        """Показва наборите от данни."""
 
         self.page_stack.setCurrentWidget(
             self.datasets_page
         )
 
     def show_experiments(self) -> None:
-        """Показва страницата с експериментите."""
+        """Показва конфигурацията на експериментите."""
 
         self.page_stack.setCurrentWidget(
             self.experiments_page
         )
 
     def show_models(self) -> None:
-        """Показва страницата с моделите."""
+        """Показва страницата за обучение."""
 
         self.page_stack.setCurrentWidget(
             self.models_page
         )
 
     def show_benchmarks(self) -> None:
-        """Показва страницата за сравняване на резултатите."""
+        """Показва историята и сравненията."""
+
+        self.benchmarks_page.refresh_history()
 
         self.page_stack.setCurrentWidget(
             self.benchmarks_page
         )
 
     def show_settings(self) -> None:
-        """Показва страницата с настройките."""
+        """Показва настройките."""
 
         self.page_stack.setCurrentWidget(
             self.settings_page
@@ -163,14 +179,14 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _wait_for_training_on_quit(self) -> None:
-        """Осигурява приключването на нишката при изход."""
+        """Осигурява приключване на работната нишка."""
 
         if self.models_page.is_training:
 
             self.models_page.wait_for_training()
 
     def closeEvent(self, event) -> None:
-        """Предотвратява затваряне по време на обучение."""
+        """Предотвратява затваряне при активно обучение."""
 
         if self.models_page.is_training:
 

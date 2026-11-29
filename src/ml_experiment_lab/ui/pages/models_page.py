@@ -1,4 +1,4 @@
-"""Страница за избор, настройка и обучение на ML модели."""
+"""Страница за конфигуриране, обучение и оценяване на ML модели."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -38,6 +39,10 @@ from ml_experiment_lab.ui.pages.experiments_page import (
 
 from ml_experiment_lab.ui.widgets.preprocessing_settings_widget import (
     PreprocessingSettingsWidget,
+)
+
+from ml_experiment_lab.ui.widgets.training_results_widget import (
+    TrainingResultsWidget,
 )
 
 from ml_experiment_lab.ui.workers.training_controller import (
@@ -133,11 +138,7 @@ class ModelsPage(QWidget):
 
     @property
     def training_result(self) -> TrainingResult | None:
-        """Връща резултата от последното успешно обучение.
-
-        При стартиране на нов експеримент старият
-        резултат се изчиства.
-        """
+        """Връща резултата от текущия завършен експеримент."""
 
         return self._training_result
 
@@ -149,12 +150,14 @@ class ModelsPage(QWidget):
 
         label.setWordWrap(True)
 
-        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setTextFormat(
+            Qt.TextFormat.PlainText
+        )
 
         return label
 
     def _build_ui(self) -> None:
-        """Изгражда графичния интерфейс."""
+        """Изгражда основния графичен интерфейс."""
 
         page_layout = QVBoxLayout(self)
 
@@ -170,8 +173,58 @@ class ModelsPage(QWidget):
         )
 
         page_layout.addWidget(title)
-
         page_layout.addWidget(subtitle)
+
+        # Основните раздели на страницата.
+        self._page_tabs = QTabWidget()
+
+        self._page_tabs.setMovable(False)
+
+        self._page_tabs.setTabsClosable(False)
+
+        self._page_tabs.setUsesScrollButtons(True)
+
+        page_layout.addWidget(
+            self._page_tabs,
+            1,
+        )
+
+        # Раздел за конфигурация и обучение.
+        self._configuration_tab = (
+            self._build_configuration_tab()
+        )
+
+        self._page_tabs.addTab(
+            self._configuration_tab,
+            "Конфигурация и обучение",
+        )
+
+        # Раздел за подробните резултати.
+        self._training_results_widget = (
+            TrainingResultsWidget()
+        )
+
+        self._page_tabs.addTab(
+            self._training_results_widget,
+            "Резултати",
+        )
+
+        self._page_tabs.setCurrentWidget(
+            self._configuration_tab
+        )
+
+        self._connect_signals()
+
+        self._update_algorithms()
+
+    def _build_configuration_tab(self) -> QWidget:
+        """Изгражда раздела за настройки и обучение."""
+
+        page = QWidget()
+
+        page_layout = QVBoxLayout(page)
+
+        page_layout.setContentsMargins(0, 0, 0, 0)
 
         # Scroll област.
         self._scroll_area = QScrollArea()
@@ -244,9 +297,7 @@ class ModelsPage(QWidget):
 
         content_layout.addStretch(1)
 
-        self._connect_signals()
-
-        self._update_algorithms()
+        return page
 
     def _build_experiment_group(self) -> QGroupBox:
         """Изгражда секцията за избрания експеримент."""
@@ -443,8 +494,8 @@ class ModelsPage(QWidget):
 
         description = self._create_label(
             "Стартирайте обучение с текущата конфигурация. "
-            "Моделът ще бъде обучен и оценен "
-            "в отделна работна нишка."
+            "След успешно оценяване подробните резултати "
+            "ще се отворят автоматично."
         )
 
         layout.addWidget(description)
@@ -502,6 +553,17 @@ class ModelsPage(QWidget):
             self._training_result_label
         )
 
+        # Директен достъп до последните резултати.
+        self._view_results_button = QPushButton(
+            "Виж подробните резултати"
+        )
+
+        self._view_results_button.setEnabled(False)
+
+        layout.addWidget(
+            self._view_results_button
+        )
+
         return group
 
     def _connect_signals(self) -> None:
@@ -529,6 +591,10 @@ class ModelsPage(QWidget):
 
         self._train_button.clicked.connect(
             self.start_training
+        )
+
+        self._view_results_button.clicked.connect(
+            self.show_training_results
         )
 
         self._training_controller.started.connect(
@@ -808,6 +874,11 @@ class ModelsPage(QWidget):
             not problems and not self.is_training
         )
 
+        self._view_results_button.setEnabled(
+            self._training_result is not None
+            and not self.is_training
+        )
+
     def _update_configuration_summary(self) -> None:
         """Обновява всички секции на обобщението."""
 
@@ -963,13 +1034,44 @@ class ModelsPage(QWidget):
         return "\n".join(details)
 
     @Slot()
+    def show_training_configuration(self) -> None:
+        """Показва раздела за конфигурация и обучение."""
+
+        self._page_tabs.setCurrentWidget(
+            self._configuration_tab
+        )
+
+    @Slot()
+    def show_training_results(self) -> None:
+        """Показва подробните резултати от обучението."""
+
+        if self.is_training:
+            return
+
+        if self._training_result is None:
+            return
+
+        self._page_tabs.setCurrentWidget(
+            self._training_results_widget
+        )
+
+    def _clear_training_results(self) -> None:
+        """Изчиства предходните резултати."""
+
+        self._training_result = None
+
+        self._training_results_widget.clear_result()
+
+        self._view_results_button.setEnabled(False)
+
+    @Slot()
     def start_training(self) -> None:
         """Стартира обучение от текущата конфигурация."""
 
-        # Предпазваме се от повторно стартиране,
-        # включително при директно извикване на метода.
         if self.is_training:
             return
+
+        self.show_training_configuration()
 
         self.refresh_experiment_configuration()
 
@@ -985,10 +1087,11 @@ class ModelsPage(QWidget):
 
             return
 
-        # Запазваме конфигурацията на конкретния експеримент.
-        self._active_request = request
+        # Изчистваме предишния резултат само след
+        # успешно валидиране на новата заявка.
+        self._clear_training_results()
 
-        self._training_result = None
+        self._active_request = request
 
         self._training_result_label.setText(
             "Текущ експеримент:\n"
@@ -1033,6 +1136,11 @@ class ModelsPage(QWidget):
 
         self._train_button.setEnabled(False)
 
+        self._view_results_button.setEnabled(False)
+
+        # По време на обучение няма готов резултат.
+        self._page_tabs.setTabEnabled(1, False)
+
         self._train_button.setText(
             "Изпълнява се обучение..."
         )
@@ -1062,6 +1170,13 @@ class ModelsPage(QWidget):
         """Запазва и визуализира успешния резултат."""
 
         self._training_result = result
+
+        # Предаваме готовия резултат на графичния компонент.
+        # Не обучаваме повторно модела и не преизчисляваме
+        # метриките.
+        self._training_results_widget.set_result(
+            result
+        )
 
         experiment = result.experiment
 
@@ -1096,6 +1211,11 @@ class ModelsPage(QWidget):
                 "Общо време: "
                 f"{result.total_seconds:.3f} s"
             ),
+            "",
+            (
+                "Подробните метрики, прогнози и отчет "
+                "са достъпни в раздел „Резултати“."
+            ),
         ]
 
         self._training_result_label.setText(
@@ -1113,7 +1233,7 @@ class ModelsPage(QWidget):
     ) -> None:
         """Визуализира грешка от работната нишка."""
 
-        self._training_result = None
+        self._clear_training_results()
 
         self._training_status_label.setText(
             f"Експериментът завърши с грешка:\n{message}"
@@ -1149,9 +1269,20 @@ class ModelsPage(QWidget):
 
         self._set_training_controls_enabled(True)
 
-        # Конфигурацията на ExperimentsPage може да
-        # е променена по време на обучението.
+        self._page_tabs.setTabEnabled(1, True)
+
+        # Конфигурацията може да е променена от друга страница.
         self.refresh_experiment_configuration()
+
+        # Отваряме резултатите едва след окончателното
+        # приключване на работната нишка.
+        if self._training_result is not None:
+
+            self.show_training_results()
+
+        else:
+
+            self.show_training_configuration()
 
     def wait_for_training(
         self,
